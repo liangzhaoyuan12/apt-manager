@@ -314,6 +314,34 @@ pub fn show_about(parent: &adw::ApplicationWindow) {
     about.present();
 }
 
+/// 把轮询到的输出行追加到文本框;视图停留在底部时自动跟随最新输出。
+/// 若用户主动向上翻阅,则不强行拉回,避免打断阅读历史输出。
+fn append_op_lines(text_view: &TextView, line_rx: &std::sync::mpsc::Receiver<String>) {
+    // 插入前先判断是否贴底(插入后 upper 会变化)
+    let vadj = text_view.vadjustment();
+    let follow = vadj.as_ref().map_or(true, |a| {
+        a.value() + a.page_size() >= a.upper() - 24.0
+    });
+
+    let buf = text_view.buffer();
+    let mut appended = false;
+    while let Ok(line) = line_rx.try_recv() {
+        let mut end = buf.end_iter();
+        buf.insert(&mut end, &format!("{line}\n"));
+        appended = true;
+    }
+
+    if appended && follow {
+        // 等布局更新后再滚动,确保能真正滚到最后一行
+        let view = text_view.clone();
+        glib::idle_add_local_once(move || {
+            let buf = view.buffer();
+            let mut end = buf.end_iter();
+            view.scroll_to_iter(&mut end, 0.0, true, 0.0, 1.0);
+        });
+    }
+}
+
 /// 执行操作对话框:弹窗显示 apt-get 输出,结束后回调
 pub fn run_op_dialog(
     parent: Option<&adw::ApplicationWindow>,
@@ -349,7 +377,6 @@ pub fn run_op_dialog(
     text_view.set_wrap_mode(gtk::WrapMode::WordChar);
     text_view.set_vexpand(true);
     text_view.add_css_class("op-output");
-    let buffer = text_view.buffer();
 
     let scrolled = ScrolledWindow::new();
     scrolled.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
@@ -392,20 +419,13 @@ pub fn run_op_dialog(
     let done_flag = Arc::new(AtomicBool::new(false));
 
     // 主循环轮询输出行
-    let buf = buffer.clone();
+    let view = text_view.clone();
     let df = done_flag.clone();
     glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+        append_op_lines(&view, &line_rx);
         if df.load(Ordering::Relaxed) {
             // 操作已结束:drain 剩余行后停止本源
-            while let Ok(line) = line_rx.try_recv() {
-                let mut end = buf.end_iter();
-                buf.insert(&mut end, &format!("{line}\n"));
-            }
             return glib::ControlFlow::Break;
-        }
-        while let Ok(line) = line_rx.try_recv() {
-            let mut end = buf.end_iter();
-            buf.insert(&mut end, &format!("{line}\n"));
         }
         glib::ControlFlow::Continue
     });
