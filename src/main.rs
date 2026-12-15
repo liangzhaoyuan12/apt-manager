@@ -6,6 +6,7 @@ mod dialogs;
 mod i18n;
 mod icons;
 mod list_page;
+mod privilege;
 mod sources;
 mod theme;
 
@@ -60,6 +61,11 @@ struct AppState {
 }
 
 fn main() {
+    // 被 pkexec 提权拉起时以 root 辅助进程模式运行,不初始化 GTK。
+    if privilege::is_helper_invocation() {
+        std::process::exit(privilege::run_helper());
+    }
+
     let app = adw::Application::builder()
         .application_id("com.liangzhaoyuan12.aptmanager")
         .flags(
@@ -144,6 +150,8 @@ fn main() {
     }
 
     app.run();
+    // 应用退出:结束提权会话,释放 root 辅助进程(下次启动需重新认证)。
+    privilege::shutdown();
 }
 
 /// deb 安装完成后的刷新回调(全局事件通道 → 主窗口列表刷新)
@@ -577,7 +585,7 @@ fn handle_event(state: &Rc<RefCell<AppState>>, ev: UiEvent) {
             stack.set_visible_child_name(&tab);
         }
         // 注:不再弹确认框——用户点安装/卸载即已知晓需要 root 权限,
-        // pkexec 会弹出系统认证框进行授权。
+        // 本会话首次特权操作由 pkexec 弹出系统认证框,后续操作复用提权会话。
         UiEvent::OpInstall(name) => {
             let st = state.clone();
             let win = state.borrow().window.clone();

@@ -97,47 +97,11 @@ fn parse_sources_content(content: &str, repos: &mut Vec<RepoStatus>) {
 /// 写入 sources.list 并刷新源
 /// 返回 (是否成功, 输出信息)
 pub fn apply_sources(content: &str) -> (bool, String) {
-    // 备份原文件
-    let backup_path = "/etc/apt/sources.list.bak";
-    if std::path::Path::new("/etc/apt/sources.list").exists() {
-        if let Err(e) = fs::copy("/etc/apt/sources.list", backup_path) {
-            return (false, format!("备份失败: {e}"));
-        }
+    // 写入与 apt-get update 均复用应用级提权会话:
+    // 首次操作 pkexec 认证,同一会话内后续操作不再重复弹认证框。
+    if let Err(e) = crate::privilege::write_sources(content) {
+        return (false, e);
     }
-
-    // 写入新内容(需要 root 权限,通过 pkexec)
-    match std::process::Command::new("pkexec")
-        .args(["tee", "/etc/apt/sources.list"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                if let Err(e) = stdin.write_all(content.as_bytes()) {
-                    return (false, format!("写入失败: {e}"));
-                }
-            }
-            // 等待 tee 完成
-            match child.wait() {
-                Ok(status) if status.success() => {
-                    // 刷新源
-                    match std::process::Command::new("pkexec")
-                        .args(["apt-get", "update"])
-                        .output()
-                    {
-                        Ok(out) => {
-                            let msg = String::from_utf8_lossy(&out.stdout);
-                            (true, msg.to_string())
-                        }
-                        Err(e) => (false, format!("刷新源失败: {e}")),
-                    }
-                }
-                Ok(_) => (false, "写入失败".to_string()),
-                Err(e) => (false, format!("执行失败: {e}")),
-            }
-        }
-        Err(e) => (false, format!("启动失败: {e}")),
-    }
+    let (ok, msg) = crate::privilege::run_apt_sync(&["update".to_string()]);
+    (ok, msg)
 }

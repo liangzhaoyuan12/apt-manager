@@ -422,7 +422,7 @@ fn fmt_file_mtime(path: &str) -> Option<String> {
     }
 }
 
-// ---- 变更操作:pkexec apt-get ----
+// ---- 变更操作 ----
 
 /// 执行 dry-run 并解析出要被删除的包列表。
 /// dry-run 不需要管理员权限,直接返回 (包名列表, 是否成功)。
@@ -460,109 +460,14 @@ pub fn dry_run_autoremove() -> (Vec<String>, bool) {
 }
 
 /// 异步执行 apt 变更操作,逐行回调输出,结束时回调结果。
-/// root 直接执行 apt-get;非 root 通过 pkexec 提权(pkexec 弹系统认证框)。
+/// 实际提权由 privilege 模块管理:首次操作 pkexec 认证,之后复用会话,
+/// 应用退出时释放会话;root 直接执行 apt-get。
 pub fn run_apt_op(
     args: Vec<String>,
     on_line: impl Fn(String) + Send + 'static,
     on_done: impl FnOnce(bool) + Send + 'static,
 ) {
-    thread::Builder::new()
-        .name("apt-op".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .build()
-                .expect("tokio runtime");
-            runtime.block_on(async move {
-                let is_root = unsafe { libc::geteuid() == 0 };
-
-                let mut cmd = if is_root {
-                    tokio::process::Command::new("apt-get")
-                } else {
-                    // pkexec:PolicyKit 认证,弹系统级认证对话框
-                    let mut c = tokio::process::Command::new("pkexec");
-                    c.arg("apt-get");
-                    c
-                };
-                cmd.args(&args);
-                let mut child = match cmd
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        on_line(format!("spawn failed: {e}"));
-                        on_done(false);
-                        return;
-                    }
-                };
-
-                // 统一输出行通道(stdout/stderr 各自线程读)
-                let (line_tx, line_rx) = tokio::sync::mpsc::channel::<String>(256);
-                if let Some(stdout) = child.stdout.take() {
-                    let tx = line_tx.clone();
-                    tokio::spawn(async move {
-                        read_lines(stdout, tx).await;
-                    });
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let tx = line_tx.clone();
-                    tokio::spawn(async move {
-                        read_lines(stderr, tx).await;
-                    });
-                }
-                drop(line_tx);
-                // 等待退出并转发输出。输出 EOF 后停止轮询 line 分支,
-                // 否则输出结束但子进程未退出时 recv() 立即返回 None,select 无
-                // await 点无限空转,占满一个 CPU 核(窗口关闭也无法终止它)。
-                let status = await_child_output(&mut child, line_rx, &on_line).await;
-                match status {
-                    Ok(s) => on_done(s.success()),
-                    Err(e) => {
-                        on_line(format!("wait failed: {e}"));
-                        on_done(false);
-                    }
-                }
-            });
-        })
-        .expect("failed to spawn apt-op thread");
-}
-
-/// 等待子进程退出,同时把 stdout/stderr 行转发给 on_line。
-/// 关键:输出流全部关闭后(EOF,line_rx 所有 sender drop)不再 poll line_rx,
-/// 否则 recv() 每次立即返回 None,tokio::select! 会忙转占满一个核。
-async fn await_child_output(
-    child: &mut tokio::process::Child,
-    mut line_rx: tokio::sync::mpsc::Receiver<String>,
-    on_line: &(dyn Fn(String) + Send),
-) -> std::io::Result<std::process::ExitStatus> {
-    let mut output_closed = false;
-    loop {
-        tokio::select! {
-            line = line_rx.recv(), if !output_closed => {
-                match line {
-                    Some(l) => on_line(l),
-                    None => output_closed = true,
-                }
-            }
-            status = child.wait() => return status,
-        }
-    }
-}
-
-async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
-    stream: R,
-    tx: tokio::sync::mpsc::Sender<String>,
-) {
-    use tokio::io::AsyncBufReadExt;
-    let mut lines = tokio::io::BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if tx.send(line).await.is_err() {
-            break;
-        }
-    }
+    crate::privilege::run_apt_op(args, on_line, on_done);
 }
 
 #[cfg(test)]
