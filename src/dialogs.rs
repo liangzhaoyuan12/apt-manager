@@ -125,7 +125,33 @@ fn read_deb_info(path: &str) -> Option<DebInfo> {
     })
 }
 
-/// .deb 包安装详情对话框:显示控制信息 + 安装按钮。
+/// .deb 包相对系统已安装版本的动作
+#[derive(Debug)]
+enum DebAction {
+    /// 未安装,或版本相同(重装)
+    Install,
+    /// 待装版本更高 → 按钮显示「更新」
+    Upgrade,
+    /// 待装版本更低 → 禁止安装,携带系统已安装版本
+    Downgrade(String),
+}
+
+/// 判定 .deb 的安装动作(纯函数,便于测试)。
+/// 用 dpkg 版本比较规则,避免 "1.0~rc1" 这类字符串被字典序误判。
+fn deb_action(deb_version: &str, installed: Option<&str>) -> DebAction {
+    use std::cmp::Ordering;
+    match installed {
+        None => DebAction::Install,
+        Some(iv) => match crate::apt_index::vercmp(deb_version, iv) {
+            Ordering::Greater => DebAction::Upgrade,
+            Ordering::Less => DebAction::Downgrade(iv.to_string()),
+            Ordering::Equal => DebAction::Install,
+        },
+    }
+}
+
+/// .deb 包安装详情对话框:显示控制信息 + 安装/更新按钮。
+/// 已安装同名包时按版本关系决定:更高显示「更新」,更低则禁用安装并提示。
 /// on_installed 在安装完成后回调(主窗口刷新用)。
 pub fn show_deb_dialog(path: &str, on_installed: impl Fn() + 'static) {
     let win = main_window(); // 可能为空(纯 deb 打开时无主窗口)
@@ -134,6 +160,10 @@ pub fn show_deb_dialog(path: &str, on_installed: impl Fn() + 'static) {
         show_deb_error(win.as_ref(), path);
         return;
     };
+
+    // 查询系统已安装版本(按 deb 架构匹配),据此决定按钮文案与可用性
+    let installed = crate::apt_index::installed_version_of(&info.package, &info.architecture);
+    let action = deb_action(&info.version, installed.as_deref());
 
     let dialog = adw::Dialog::new();
     dialog.set_title(i18n::t("deb_install"));
@@ -171,10 +201,27 @@ pub fn show_deb_dialog(path: &str, on_installed: impl Fn() + 'static) {
     spacer.set_hexpand(true);
     top.append(&spacer);
 
-    let install = Button::with_label(i18n::t("install"));
+    let (btn_label, blocked) = match &action {
+        DebAction::Upgrade => (i18n::t("update"), false),
+        DebAction::Downgrade(_) => (i18n::t("install"), true),
+        DebAction::Install => (i18n::t("install"), false),
+    };
+    let install = Button::with_label(btn_label);
     install.add_css_class("suggested-action");
+    install.set_sensitive(!blocked);
     top.append(&install);
     root_content.append(&top);
+
+    // ---- 版本降级警告:系统已装更新版本,禁止安装此较低版本 ----
+    let warning = Label::new(None);
+    warning.add_css_class("deb-warning");
+    warning.set_xalign(0.0);
+    warning.set_wrap(true);
+    warning.set_visible(blocked);
+    if let DebAction::Downgrade(iv) = &action {
+        warning.set_label(&i18n::t("deb_downgrade_warning").replace("{version}", iv));
+    }
+    root_content.append(&warning);
 
     // ---- 滚动区:信息(单列)+ 描述,只保留垂直滚动 ----
     let scroll = ScrolledWindow::new();
@@ -236,6 +283,10 @@ pub fn show_deb_dialog(path: &str, on_installed: impl Fn() + 'static) {
     });
     // on_installed 只能触发一次,用 RefCell 包装供 Fn 闭包取用
     let on_installed = Rc::new(RefCell::new(Some(on_installed)));
+    let op_label = match &action {
+        DebAction::Upgrade => i18n::t("update").to_string(),
+        _ => i18n::t("install").to_string(),
+    };
     install.connect_clicked({
         let d = dialog.clone();
         let path = path.to_string();
@@ -244,7 +295,7 @@ pub fn show_deb_dialog(path: &str, on_installed: impl Fn() + 'static) {
         let cb = on_installed.clone();
         move |_| {
             d.close();
-            let title = format!("{}: {package}", i18n::t("install"));
+            let title = format!("{}: {package}", op_label);
             let args = vec!["install", "-y", path.as_str()];
             if let Some(cb) = cb.borrow_mut().take() {
                 run_op_dialog(win2.as_ref(), &title, &args, cb);
@@ -698,6 +749,31 @@ pub fn show_sources_dialog(parent: &adw::ApplicationWindow, on_done: impl Fn() +
     });
 
     dialog.present(Some(parent));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// .deb 版本关系判定:覆盖未安装/同版本/升级/降级及 dpkg 版本规则边界
+    #[test]
+    fn deb_action_by_version() {
+        assert!(matches!(deb_action("1.0", None), DebAction::Install));
+        // 版本相同视为重装,保持原有安装能力
+        assert!(matches!(deb_action("1.0", Some("1.0")), DebAction::Install));
+        // 待装版本更高 → 更新
+        assert!(matches!(deb_action("2.0", Some("1.0")), DebAction::Upgrade));
+        // 待装版本更低 → 禁用,并带出系统已装版本用于提示
+        match deb_action("1.0", Some("2.0")) {
+            DebAction::Downgrade(v) => assert_eq!(v, "2.0"),
+            other => panic!("expected Downgrade, got {other:?}"),
+        }
+        // dpkg 规则:~rc 比正式版小
+        assert!(matches!(deb_action("1.0~rc1", Some("1.0")), DebAction::Downgrade(_)));
+        assert!(matches!(deb_action("1.0", Some("1.0~rc1")), DebAction::Upgrade));
+        // epoch 优先于版本串
+        assert!(matches!(deb_action("1:1.0", Some("2.0")), DebAction::Upgrade));
+    }
 }
 
 /// 生成带选项的源配置

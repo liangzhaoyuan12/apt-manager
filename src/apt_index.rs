@@ -544,6 +544,31 @@ fn char_order(c: Option<u8>) -> i32 {
     }
 }
 
+/// 查询某个包当前已安装的版本(只读 dpkg status,不扫描仓库索引)。
+/// 多架构同名包时按目标架构精确匹配;target_arch 为 "all" 时匹配本机架构或 "all"。
+/// 用于 .deb 安装对话框判断「待装版本 vs 已装版本」的关系。
+pub fn installed_version_of(name: &str, target_arch: &str) -> Option<String> {
+    let f = fs::File::open(STATUS_FILE).ok()?;
+    let native = native_arch();
+    let mut found: Option<String> = None;
+    for_each_stanza(BufReader::with_capacity(BUF_CAP, f), |st| {
+        if st.package != name || !is_installed_status(&st.status) {
+            return true;
+        }
+        let arch_match = if target_arch == "all" {
+            st.architecture == native || st.architecture == "all"
+        } else {
+            st.architecture == target_arch
+        };
+        if arch_match {
+            found = Some(st.version.clone());
+            return false; // 命中即停
+        }
+        true
+    });
+    found
+}
+
 // -------------------------------------------------------------- 快照数据
 
 #[derive(Clone)]
@@ -751,6 +776,18 @@ pub fn detail(name: &str) -> DetailFacts {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// 查询已安装版本:dpkg 必然已安装,按架构精确匹配;不存在的包返回 None
+    #[test]
+    fn installed_version_of_query() {
+        let arch = native_arch();
+        let v = installed_version_of("dpkg", &arch).expect("dpkg 应已安装");
+        assert!(!v.is_empty());
+        assert!(
+            installed_version_of("apt-manager-no-such-package-test", &arch).is_none(),
+            "不存在的包应返回 None"
+        );
+    }
 
     /// 与 apt 自身的视图对照:`apt-cache dumpavail` 每个包名输出一条记录,
     /// 版本应与我们选出的候选版本一致,否则说明候选版本/优先级算法有偏差。

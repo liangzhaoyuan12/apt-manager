@@ -449,6 +449,13 @@ button.ghost-btn:hover {
   line-height: 1.6;
 }
 
+/* .deb 安装:版本降级警告 */
+.deb-warning {
+  color: var(--destructive);
+  font-size: 13px;
+  font-weight: 600;
+}
+
 /* 多选:已选条目卡片(popover) */
 .sel-pop {
   background: var(--pager-bg);
