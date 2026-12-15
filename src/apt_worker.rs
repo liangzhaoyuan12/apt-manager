@@ -1,10 +1,10 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
-use rust_apt::cache::PackageSort;
-use rust_apt::{new_cache, Cache};
+use crate::apt_index;
 
 /// 包列表中的单个条目(快照)
 #[derive(Debug, Clone)]
@@ -114,67 +114,70 @@ impl AptWorker {
 }
 
 fn worker_loop(rx: Receiver<Req>) {
-    // cache 惰性创建;每次 Snapshot 都重建,否则 apt-get 卸载/安装/update 后
-    // 内存 cache 仍是旧状态,列表刷新拿到的是过期数据。
-    let mut cache: Option<Cache> = None;
+    // 不缓存 apt 状态:每次快照都重读 /var/lib/apt/lists 与 dpkg status,
+    // 否则 apt-get update/install 之后列表拿到的还是旧数据。
     while let Ok(req) = rx.recv() {
         match req {
-            Req::Snapshot(reply) => match new_cache!() {
-                Ok(c) => {
-                    // 图标映射随每次快照重建:安装/卸载后新包的 desktop 图标能同步进来
-                    let icons = build_icon_map();
-                    let snap = Arc::new(build_snapshot(&c, &icons));
-                    cache = Some(c);
-                    let _ = reply.send(snap);
-                }
-                Err(e) => {
-                    eprintln!("apt cache rebuild failed: {e:?}");
-                    let _ = reply.send(Arc::new(Vec::new()));
-                }
-            },
+            Req::Snapshot(reply) => {
+                // 图标映射随每次快照重建:安装/卸载后新包的 desktop 图标能同步进来
+                let icons = build_icon_map();
+                let snap = Arc::new(build_snapshot(&icons));
+                let _ = reply.send(snap);
+            }
             Req::Detail { name, reply } => {
-                if cache.is_none() {
-                    match new_cache!() {
-                        Ok(c) => cache = Some(c),
-                        Err(e) => {
-                            eprintln!("apt cache open failed: {e:?}");
-                            let _ = reply.send(None);
-                            continue;
-                        }
-                    }
-                }
-                let c = cache.as_ref().expect("cache initialized above");
-                let detail = build_detail(c, &name);
-                let _ = reply.send(detail);
+                let _ = reply.send(build_detail(&name));
             }
         }
     }
 }
 
-/// 全量快照:69k 包带摘要约 7 秒,后台线程执行
-fn build_snapshot(cache: &Cache, icons: &HashMap<String, String>) -> Vec<PkgInfo> {
-    let mut out = Vec::with_capacity(70000);
-    for pkg in cache.packages(&PackageSort::default().names()) {
-        let name = pkg.name().to_string();
-        let candidate_version = pkg.candidate().map(|v| v.version().to_string()).unwrap_or_default();
-        let installed_version = pkg
-            .installed()
-            .map(|v| v.version().to_string())
+/// 全量快照:已安装集合 ∪ 仓库可用包,按包名排序
+fn build_snapshot(icons: &HashMap<String, String>) -> Vec<PkgInfo> {
+    let facts = apt_index::load();
+
+    let mut names: Vec<&str> = Vec::with_capacity(facts.candidate.len() + facts.installed.len());
+    names.extend(facts.candidate.keys().map(String::as_str));
+    names.extend(facts.installed.keys().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
+
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let inst = facts.installed.get(name);
+        let cand = facts.candidate.get(name);
+
+        let installed = inst.is_some();
+        let installed_version = inst.map(|i| i.version.clone()).unwrap_or_default();
+        // 本地装的包(已下架/自编译)没有仓库记录时,版本列回退到已安装版本
+        let version = cand
+            .map(|c| c.version.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| installed_version.clone());
+
+        let upgradable = match (inst, cand) {
+            (Some(i), Some(c)) => apt_index::vercmp(&c.version, &i.version) == Ordering::Greater,
+            _ => false,
+        };
+
+        let summary = cand
+            .map(|c| c.summary.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| inst.map(|i| i.summary.clone()))
             .unwrap_or_default();
-        let summary = pkg.candidate().and_then(|v| v.summary()).unwrap_or_default();
-        let installed = pkg.is_installed();
+
         let icon = if installed {
-            icons.get(&name).cloned().unwrap_or_default()
+            icons.get(name).cloned().unwrap_or_default()
         } else {
             String::new()
         };
+
         out.push(PkgInfo {
-            name,
-            version: candidate_version,
+            name: name.to_string(),
+            version,
             installed_version,
             summary,
             installed,
-            upgradable: pkg.is_upgradable(),
+            upgradable,
             icon,
         });
     }
@@ -214,18 +217,39 @@ fn build_icon_map() -> HashMap<String, String> {
     map
 }
 
-fn build_detail(cache: &Cache, name: &str) -> Option<PkgDetail> {
-    let pkg = cache.get(name)?;
-    let cand = pkg.candidate();
-    let inst = pkg.installed();
-    let pkg_name = pkg.name().to_string();
+/// 取字段:候选记录优先,回退已安装记录
+fn pick(cand: Option<&apt_index::Record>, inst: Option<&apt_index::Record>, f: fn(&apt_index::Record) -> &str) -> String {
+    cand.map(f)
+        .filter(|s| !s.is_empty())
+        .or_else(|| inst.map(f).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_string()
+}
 
-    // 任意索引字段:候选版本优先,回退已安装版本
-    let rec = |field: &str| {
-        cand.as_ref()
-            .and_then(|v| v.get_record(field))
-            .or_else(|| inst.as_ref().and_then(|v| v.get_record(field)))
-    };
+fn build_detail(name: &str) -> Option<PkgDetail> {
+    let facts = apt_index::detail(name);
+    let cand = facts.candidate.as_ref();
+    let inst = facts.installed_record.as_ref();
+    if cand.is_none() && inst.is_none() {
+        return None;
+    }
+
+    let pkg_name = cand
+        .map(|r| r.name.clone())
+        .or_else(|| inst.map(|r| r.name.clone()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| name.to_string());
+
+    let installed = inst.is_some();
+    // 候选:仓库里有就用仓库的,否则回退已安装版本
+    let candidate_version = cand
+        .map(|r| r.version.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| facts.installed_version.clone());
+
+    let upgradable = installed
+        && cand.is_some()
+        && apt_index::vercmp(&candidate_version, &facts.installed_version) == Ordering::Greater;
 
     // 桌面文件信息(仅已安装包有本地文件)
     let zh = crate::i18n::current_is_zh();
@@ -233,58 +257,66 @@ fn build_detail(cache: &Cache, name: &str) -> Option<PkgDetail> {
     let mut display_name = pkg_name.clone();
     let mut exec_command = String::new();
     let mut icon = String::new();
-    if let Some(list) = installed_file_list(&pkg_name) {
-        if let Some(df) = find_desktop_file(&list) {
-            if let Some(d) = parse_desktop(&df) {
-                display_name = localize_name(&d, zh);
-                exec_command = d.exec;
-                icon = d.icon;
-                desktop_file = df;
+    if installed {
+        if let Some(list) = installed_file_list(&pkg_name) {
+            if let Some(df) = find_desktop_file(&list) {
+                if let Some(d) = parse_desktop(&df) {
+                    display_name = localize_name(&d, zh);
+                    exec_command = d.exec;
+                    icon = d.icon;
+                    desktop_file = df;
+                }
             }
         }
     }
 
-    // 更新时间:Deepin 仓库索引无 Date 字段,已安装包用 dpkg info 文件 mtime 近似
-    let date = inst
-        .as_ref()
-        .and_then(|_| fmt_file_mtime(&format!("/var/lib/dpkg/info/{pkg_name}.list")))
-        .unwrap_or_default();
+    // 更新时间:仓库索引里的 Date 不可靠(Deepin 等镜像没有),已安装包用
+    // dpkg info 文件 mtime 近似
+    let date = if installed {
+        fmt_file_mtime(&format!("/var/lib/dpkg/info/{pkg_name}.list")).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // 安装后占用:apt 内部是 KB,这里统一成字节(与旧版 rust-apt 行为一致)
+    let installed_size = inst
+        .map(|r| r.installed_size_kb * 1024)
+        .or_else(|| cand.map(|r| r.installed_size_kb * 1024))
+        .filter(|&sz| sz > 0)
+        .unwrap_or(0);
+
+    let download_url = match cand {
+        Some(r) if !r.filename.is_empty() && !r.archive_uri.is_empty() => {
+            format!("{}/{}", r.archive_uri.trim_end_matches('/'), r.filename)
+        }
+        _ => String::new(),
+    };
 
     Some(PkgDetail {
         name: pkg_name,
         display_name,
-        candidate_version: cand.as_ref().map(|v| v.version().to_string()).unwrap_or_default(),
-        installed_version: inst.as_ref().map(|v| v.version().to_string()).unwrap_or_default(),
-        summary: cand
-            .as_ref()
-            .and_then(|v| v.summary())
-            .or_else(|| inst.as_ref().and_then(|v| v.summary()))
-            .unwrap_or_default(),
-        description: cand
-            .as_ref()
-            .and_then(|v| v.description())
-            .or_else(|| inst.as_ref().and_then(|v| v.description()))
-            .unwrap_or_default(),
-        section: cand.as_ref().and_then(|v| v.section().ok()).unwrap_or("").to_string(),
-        // rust-apt installed_size() 已把 Installed-Size(KB) 转成字节
-        installed_size: inst
-            .as_ref()
-            .map(|v| v.installed_size())
-            .or_else(|| cand.as_ref().map(|v| v.installed_size()))
-            .unwrap_or(0),
-        package_size: cand.as_ref().map(|v| v.size()).unwrap_or(0),
-        maintainer: rec("Maintainer").unwrap_or_default(),
-        architecture: cand.as_ref().map(|v| v.arch().to_string()).unwrap_or_default(),
-        homepage: rec("Homepage").unwrap_or_default(),
-        download_url: cand.as_ref().and_then(|v| v.uris().next()).unwrap_or_default(),
+        candidate_version,
+        installed_version: facts.installed_version.clone(),
+        summary: pick(cand, inst, |r| &r.summary),
+        description: pick(cand, inst, |r| &r.description),
+        section: pick(cand, inst, |r| &r.section),
+        installed_size,
+        package_size: cand.map(|r| r.size).unwrap_or(0),
+        maintainer: pick(cand, inst, |r| &r.maintainer),
+        architecture: cand
+            .map(|r| r.arch.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| facts.installed_arch.clone()),
+        homepage: pick(cand, inst, |r| &r.homepage),
+        download_url,
         date,
         desktop_file,
         exec_command: exec_command.clone(),
         icon,
         exec_path: exec_command.split_whitespace().next().unwrap_or("").to_string(),
-        depends: rec("Depends").unwrap_or_default(),
-        installed: pkg.is_installed(),
-        upgradable: pkg.is_upgradable(),
+        depends: pick(cand, inst, |r| &r.depends),
+        installed,
+        upgradable,
     })
 }
 
@@ -537,94 +569,92 @@ async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
 mod tests {
     use super::*;
 
-    /// rust-apt 的 Cache/apt 全局状态非线程安全:并发 new_cache! 会 glibc 堆损坏,
-    /// 用例间串行化(--test-threads>1 也安全)。
-    static APT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn find_desktop_prefers_applications_dir() {
         let list = vec![
             "/usr/share/doc".to_string(),
-            "/usr/share/applications/deepin-music.desktop".to_string(),
+            "/usr/share/applications/example.desktop".to_string(),
         ];
         assert_eq!(
             find_desktop_file(&list).as_deref(),
-            Some("/usr/share/applications/deepin-music.desktop")
+            Some("/usr/share/applications/example.desktop")
         );
         assert_eq!(find_desktop_file(&[]), None);
     }
 
     #[test]
-    fn desktop_parse_zh_and_exec() {
-        let d = parse_desktop("/usr/share/applications/deepin-music.desktop").expect("desktop file");
-        assert_eq!(localize_name(&d, true), "音乐");
-        assert_eq!(d.exec, "deepin-music %F");
-        assert_eq!(d.icon, "deepin-music");
+    fn desktop_parse_name_exec_icon() {
+        let path = std::env::temp_dir().join("apt-manager-test.desktop");
+        std::fs::write(
+            &path,
+            "[Desktop Entry]\nName=Example App\nName[zh_CN]=示例应用\nExec=example %F\nIcon=example\n\n[Desktop Action new]\nName=Should Be Ignored\n",
+        )
+        .expect("write temp desktop");
+        let d = parse_desktop(path.to_str().unwrap()).expect("desktop file");
+        assert_eq!(localize_name(&d, true), "示例应用");
+        assert_eq!(localize_name(&d, false), "Example App");
+        assert_eq!(d.exec, "example %F");
+        assert_eq!(d.icon, "example");
+        let _ = std::fs::remove_file(&path);
     }
 
+    /// 版本比较:Danish/greedy 排序规则的关键用例
     #[test]
-    fn desktop_parse_en_fallback() {
-        let d = parse_desktop("/usr/share/applications/deepin-music.desktop").expect("desktop file");
-        assert_eq!(localize_name(&d, false), "Deepin Music");
-    }
-
-    /// 图标映射:本机已安装的 deepin-music 应有 Icon
-    #[test]
-    fn icon_map_finds_installed_desktop_icons() {
-        let _g = APT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let t = std::time::Instant::now();
-        let map = build_icon_map();
-        let elapsed = t.elapsed();
-        eprintln!("build_icon_map: {} entries in {:?}", map.len(), elapsed);
-        assert_eq!(map.get("deepin-music").map(String::as_str), Some("deepin-music"));
-        assert!(!map.is_empty());
-    }
-
-    /// 快照构建耗时基线(打印,便于观察性能回归)
-    #[test]
-    fn snapshot_timing() {
-        let _g = APT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let t = std::time::Instant::now();
-        let cache = new_cache!().expect("apt cache");
-        let open = t.elapsed();
-        let t = std::time::Instant::now();
-        let snap = build_snapshot(&cache, &build_icon_map());
-        eprintln!("new_cache={open:?} build_snapshot={:?} pkgs={}", t.elapsed(), snap.len());
+    fn version_compare_matches_dpkg() {
+        let cases = [
+            ("1.0", "1.0", Ordering::Equal),
+            ("1.0-1", "1.0-2", Ordering::Less),
+            ("1.0~rc1", "1.0", Ordering::Less),
+            ("1.0", "1.0+b1", Ordering::Less),
+            ("1:1.0", "2.0", Ordering::Greater),
+            ("2.10", "2.9", Ordering::Greater),
+            ("1.0.0", "1.0", Ordering::Greater),
+            ("1.2.3-1~bpo12+1", "1.2.3-1", Ordering::Less),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(apt_index::vercmp(a, b), want, "compare {a} vs {b}");
+        }
     }
 
     #[test]
     fn mtime_is_local_datetime() {
-        let s = fmt_file_mtime("/var/lib/dpkg/info/deepin-music.list").expect("mtime");
+        // 取任意一个一定存在的 dpkg info 文件
+        let path = "/var/lib/dpkg/info/dpkg.list";
+        let s = fmt_file_mtime(path).expect("mtime");
         assert_eq!(s.len(), 19);
         assert_eq!(&s[4..5], "-");
         assert_eq!(&s[13..14], ":");
     }
 
-    /// 端到端:build_detail 全字段(依赖本机 apt 缓存与已安装的 deepin-music)
+    /// 快照:必须包含已安装的 dpkg,且 installed/upgradable 互洽
+    #[test]
+    fn snapshot_contains_installed_packages() {
+        let t = std::time::Instant::now();
+        let snap = build_snapshot(&HashMap::new());
+        eprintln!("build_snapshot: {} entries in {:?}", snap.len(), t.elapsed());
+        assert!(snap.len() > 10);
+        let dpkg = snap.iter().find(|p| p.name == "dpkg").expect("dpkg in snapshot");
+        assert!(dpkg.installed);
+        assert!(!dpkg.version.is_empty());
+        assert!(snap.windows(2).all(|w| w[0].name <= w[1].name), "snapshot 必须按包名排序");
+        // 可更新的一定是已安装的
+        assert!(snap.iter().all(|p| !p.upgradable || p.installed));
+    }
+
+    /// 详情:dpkg 全字段(仓库字段 + 本地 desktop 无关)
     #[test]
     fn detail_all_fields() {
-        let _g = APT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = new_cache!().expect("apt cache");
-        let d = build_detail(&cache, "deepin-music").expect("detail");
-        assert_eq!(d.name, "deepin-music");
-        assert_eq!(d.display_name, "音乐");
-        // 仓库可能比已安装新,只断言非空(硬编码版本会随 apt update 失效)
-        assert!(!d.candidate_version.is_empty());
-        assert_eq!(d.installed_version, "7.0.61");
-        assert_eq!(d.architecture, "loong64");
-        assert!(d.maintainer.contains("packages@deepin.com"));
-        assert!(d.homepage.contains("deepin.org"));
-        assert!(d.depends.contains("libc6 (>= 2.38)"));
-        // 候选版本随仓库变化,断言文件名前缀/架构即可
-        assert!(d.download_url.contains("deepin-music_") && d.download_url.ends_with("_loong64.deb"));
-        assert_eq!(d.desktop_file, "/usr/share/applications/deepin-music.desktop");
-        assert_eq!(d.icon, "deepin-music");
-        assert_eq!(d.exec_command, "deepin-music %F");
-        assert_eq!(d.exec_path, "deepin-music");
-        // 大小随版本变化,断言量级即可(避免 apt update 后断言失效)
-        assert!(d.installed_size > 1_000_000);
-        assert!(d.package_size > 1_000_000);
-        assert!(!d.date.is_empty());
+        let t = std::time::Instant::now();
+        let d = build_detail("dpkg").expect("detail");
+        eprintln!("build_detail(dpkg) = {:?}", t.elapsed());
+        assert_eq!(d.name, "dpkg");
         assert!(d.installed);
+        assert!(!d.installed_version.is_empty());
+        assert!(!d.summary.is_empty());
+        assert_eq!(d.architecture, apt_index::native_arch());
+        assert!(d.installed_size > 0);
+        if !d.candidate_version.is_empty() && d.candidate_version != d.installed_version {
+            assert!(d.download_url.contains("pool/"), "url={}", d.download_url);
+        }
     }
 }

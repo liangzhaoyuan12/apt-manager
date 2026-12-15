@@ -1,0 +1,19 @@
+# apt-manager 构建配置
+#
+# 目标:同一个二进制要能在所有 Debian 系(apt)发行版上跑,不能把编译机的
+# 环境版本焊进产物。详见 src/apt_index.rs 顶部说明(apt/libapt-pkg 部分已改为
+# 纯文件解析,不再链接 libapt-pkg)。
+#
+# 下面这条处理 Rust 标准库侧剩下的唯一一处 glibc 版本耦合:
+# 新版 Rust 的 std 用 weak 符号探测 glibc 2.39 才有的 `pidfd_spawnp` /
+# `pidfd_getpid`(用 dlsym 查,查不到就走普通 posix_spawn)。但链接器会把它们
+# 记成「必须提供 GLIBC_2.39」的版本依赖,导致在 glibc 2.36 的 Debian 12 上
+# 启动直接报 `version GLIBC_2.39 not found` —— 即使这两个符号根本用不到。
+#
+# 把它们定义为绝对符号 0 后:版本依赖消失,dlsym 返回 NULL,std 自动回退到
+# posix_spawn,行为不变(仅少一个 pidfd 优化)。
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = [
+    "-Clink-arg=-Wl,--defsym=pidfd_spawnp=0",
+    "-Clink-arg=-Wl,--defsym=pidfd_getpid=0",
+]

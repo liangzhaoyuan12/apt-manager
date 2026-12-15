@@ -22,14 +22,14 @@ English | [简体中文](README.zh-CN.md)
 | Rust | edition 2024 |
 | GTK4 | gtk4-rs 0.11, requires GTK 4.6+ |
 | glib / pango | Core libraries and text layout |
-| rust-apt | Reads the system apt / dpkg database |
+| built-in parser | Reads `dpkg status` and the `apt lists` indexes directly, no libapt-pkg linkage |
 | tokio | Asynchronously runs apt-get and streams output |
 | libc | Detects euid to decide the elevation path |
 
 ## Requirements
 
 - A Debian-based system (Debian / Ubuntu / Deepin, etc.)
-- GTK 4.6 or newer
+- GTK 4.6 or newer, libadwaita 1.5 or newer
 - All CPU architectures supported: amd64, arm64, loong64 (LoongArch), riscv64, ppc64el, s390x, etc.
 - Package-changing operations need `pkexec` (provided by the `pkexec` or `policykit-1` package)
 
@@ -54,12 +54,17 @@ For other architectures (arm64, riscv64, ...), build the package yourself as des
 
 - Rust toolchain (rustc 1.85+, edition 2024 support)
 - pkg-config
-- libgtk-4-dev (>= 4.6)
+- libgtk-4-dev (>= 4.6), libadwaita-1-dev (>= 1.5)
 
 ```bash
 # Debian-based: install build dependencies
-sudo apt install pkg-config libgtk-4-dev
+sudo apt install pkg-config libgtk-4-dev libadwaita-1-dev
 ```
+
+> `libapt-pkg-dev` is no longer required: the app parses apt/dpkg's local data files
+> itself, so the binary carries no `libapt-pkg` dependency and one .deb works across
+> distro releases with different apt ABIs. The only version floors now come from the
+> UI stack (libadwaita >= 1.5) and glibc (>= 2.36).
 
 ### One-shot Packaging
 

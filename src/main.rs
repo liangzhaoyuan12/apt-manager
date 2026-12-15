@@ -1,3 +1,4 @@
+mod apt_index;
 mod apt_worker;
 mod config;
 mod detail_page;

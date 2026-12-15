@@ -22,14 +22,14 @@
 | Rust | edition 2024 |
 | GTK4 | gtk4-rs 0.11,最低 GTK 4.6 |
 | glib / pango | 基础库与文本布局 |
-| rust-apt | 读取系统 apt / dpkg 数据库 |
+| 内置解析器 | 直接读 `dpkg status` 与 `apt lists` 索引,不链接 libapt-pkg |
 | tokio | 异步执行 apt-get 并流式回传输出 |
 | libc | 检测 euid,决定提权方式 |
 
 ## 系统要求
 
 - Debian 系系统(Debian / Ubuntu / Deepin 等)
-- GTK 4.6 及以上
+- GTK 4.6 及以上、libadwaita 1.5 及以上
 - 支持所有 CPU 架构:amd64、arm64、loong64(龙芯)、riscv64、ppc64el、s390x 等
 - 软件变更操作需要 `pkexec`(policykit-1 或 pkexec 包)
 
@@ -54,12 +54,17 @@ sudo apt install ./apt-manager_0.1.0_amd64.deb
 
 - Rust 工具链(rustc 1.85+,支持 edition 2024)
 - pkg-config
-- libgtk-4-dev(>= 4.6)
+- libgtk-4-dev(>= 4.6)、libadwaita-1-dev(>= 1.5)
 
 ```bash
 # Debian 系安装编译依赖
-sudo apt install pkg-config libgtk-4-dev
+sudo apt install pkg-config libgtk-4-dev libadwaita-1-dev
 ```
+
+> 不再需要 `libapt-pkg-dev`:项目已改为直接解析 apt/dpkg 的本地数据文件,
+> 二进制不带 `libapt-pkg` 依赖,因此同一个 deb 可以装在不同代 apt 的发行版上
+> (apt 6.0 时代到 7.0 时代都行),不会因为 apt 大版本升级而失效。
+> 唯一的版本门槛来自界面库(libadwaita >= 1.5)和 glibc(>= 2.36)。
 
 ### 一键打包
 
@@ -92,7 +97,7 @@ sudo apt install ./dist/apt-manager_0.1.0_loong64.deb
 
 ### 运行依赖(deb 自动处理)
 
-`libgtk-4-1 (>= 4.6)`、`libpango-1.0-0`、`libglib2.0-0`、`libc6`、`apt`、`dpkg`、`pkexec | policykit-1`
+`libgtk-4-1 (>= 4.6)`、`libadwaita-1-0 (>= 1.5)`、`libpango-1.0-0`、`libglib2.0-0`、`libc6`、`apt`、`dpkg`、`pkexec | policykit-1`
 
 ## 开源协议
 
